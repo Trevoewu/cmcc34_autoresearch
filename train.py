@@ -43,7 +43,7 @@ from prepare import (
 # ---------------------------------------------------------------------------
 
 MODEL_NAME = BASE_MODEL
-RUN_NAME = "ensemble3_bs4_wmf2"
+RUN_NAME = "ensemble5_bs4_wmf2"
 TEXT_COLUMN = "word_mf2"
 MAX_LENGTH = MAX_SEQ_LEN
 BATCH_SIZE = 4
@@ -53,7 +53,7 @@ WEIGHT_DECAY = 0.01
 WARMUP_RATIO = 0.1
 LABEL_SMOOTHING = 0.05
 PATIENCE = 5
-SEEDS = [13, 42, 88]
+SEEDS = [13, 21, 42, 88, 100]
 SEED = SEEDS[0]
 
 
@@ -134,29 +134,40 @@ def train_seed(seed: int, label_maps, tokenizer, device) -> tuple[float, Path]:
 
 def ensemble_submission(model_dirs: list[Path], tokenizer, label_maps, device, output_path: Path) -> Path:
     from prepare import make_dataloader, predict_indices
+    from contextlib import nullcontext
+
     test_loader = make_dataloader(
         "test", tokenizer, BATCH_SIZE, label_maps,
         text_col=TEXT_COLUMN, max_length=MAX_LENGTH, shuffle=False,
     )
 
-    models = [AutoModelForSequenceClassification.from_pretrained(str(d), ignore_mismatched_sizes=True).to(device) for d in model_dirs]
     all_logits = []
+    all_ids = []
 
-    for batch in test_loader:
-        model_inputs, _, ids = move_batch_to_device(batch, device)
-        logits_list = [m(**model_inputs).logits for m in models]
-        avg_logits = torch.stack(logits_list).mean(dim=0)
-        all_logits.append(avg_logits.cpu())
+    with torch.no_grad():
+        for batch in test_loader:
+            model_inputs, _, ids = move_batch_to_device(batch, device)
+            all_ids.extend(ids)
+            summed_logits = None
+            for d in model_dirs:
+                m = AutoModelForSequenceClassification.from_pretrained(str(d), ignore_mismatched_sizes=True).to(device)
+                m.eval()
+                logits = m(**model_inputs).logits
+                if summed_logits is None:
+                    summed_logits = logits
+                else:
+                    summed_logits += logits
+                del m
+                torch.cuda.empty_cache()
+            avg_logits = summed_logits / len(model_dirs)
+            all_logits.append(avg_logits.cpu())
 
     logits = torch.cat(all_logits)
     pred_indices = logits.argmax(dim=-1).tolist()
 
     import pandas as pd
     rows = []
-    for sample_id, pred_index in zip(
-        [sample_id for batch in test_loader for sample_id in (move_batch_to_device(batch, device)[2] or [])],
-        pred_indices,
-    ):
+    for sample_id, pred_index in zip(all_ids, pred_indices):
         label_id = label_maps.index_to_id[pred_index]
         rows.append({"ID": sample_id, "num_cnum": label_id})
 
