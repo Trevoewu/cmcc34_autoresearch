@@ -24,12 +24,14 @@ Expected files:
 data/train.csv
 data/dev.csv
 data/test.csv        # or data/kaggle_test.csv
+data/sample_submissio.csv
 ```
 
 Required columns:
 
 - train/dev: `word_mf2`, `sentence_sep`, `label_raw`, `c_numerical`
 - test: `ID`, `word_mf2`, `sentence_sep`
+- sample submission: `ID`, `num_cnum`
 
 The rule is strict:
 
@@ -73,8 +75,8 @@ outputs/macbert_baseline/submission.csv
 The submission format is fixed by `prepare.py`:
 
 ```csv
-Id,Category
-test_00000,办理取消
+ID,num_cnum
+test_00000,2
 ```
 
 ## Baseline Method

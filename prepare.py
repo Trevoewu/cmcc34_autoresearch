@@ -41,12 +41,14 @@ ALT_TEXT_COL = "word_mf2"
 LABEL_COL = "c_numerical"
 CATEGORY_COL = "label_raw"
 TEST_ID_COL = "ID"
+SUBMISSION_LABEL_COL = "num_cnum"
 
 DATA_DIR = Path("data")
 OUTPUT_DIR = Path("outputs")
 TRAIN_FILE = "train.csv"
 DEV_FILE = "dev.csv"
 TEST_FILE_CANDIDATES = ("kaggle_test.csv", "test.csv")
+SAMPLE_SUBMISSION_CANDIDATES = ("submission_sample.csv", "sample_submission.csv", "sample_submissio.csv")
 SUBMISSION_FILE = "submission.csv"
 LABEL_MAP_FILE = "label_map.json"
 
@@ -75,6 +77,10 @@ def required_paths(data_dir: Path = DATA_DIR) -> dict[str, Path]:
     dev_path = data_dir / DEV_FILE
     test_path = next((data_dir / name for name in TEST_FILE_CANDIDATES if (data_dir / name).exists()), data_dir / TEST_FILE_CANDIDATES[-1])
     return {"train": train_path, "dev": dev_path, "test": test_path}
+
+
+def sample_submission_path(data_dir: Path = DATA_DIR) -> Path | None:
+    return next((data_dir / name for name in SAMPLE_SUBMISSION_CANDIDATES if (data_dir / name).exists()), None)
 
 
 def data_ready(data_dir: Path = DATA_DIR) -> bool:
@@ -142,6 +148,14 @@ def validate_data(data_dir: Path = DATA_DIR) -> None:
                 raise ValueError(f"{name} split is missing required column {col!r}")
     if TEST_ID_COL not in test.columns:
         raise ValueError(f"test split is missing required id column {TEST_ID_COL!r}")
+    sample_path = sample_submission_path(data_dir)
+    if sample_path is not None:
+        sample = read_csv(sample_path)
+        if list(sample.columns) != [TEST_ID_COL, SUBMISSION_LABEL_COL]:
+            raise ValueError(
+                f"sample submission must have columns [{TEST_ID_COL!r}, {SUBMISSION_LABEL_COL!r}], "
+                f"got {list(sample.columns)} from {sample_path}"
+            )
     labels = build_label_maps(train)
     missing_dev_labels = sorted(set(dev[LABEL_COL].astype(int)) - set(labels.label_ids))
     if missing_dev_labels:
@@ -346,7 +360,7 @@ def write_submission(
     rows = []
     for sample_id, pred_index in predict_indices(model, test_loader, device):
         label_id = label_maps.index_to_id[pred_index]
-        rows.append({"Id": sample_id, "Category": label_maps.id_to_category[label_id]})
+        rows.append({TEST_ID_COL: sample_id, SUBMISSION_LABEL_COL: label_id})
     output_path.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(rows).to_csv(output_path, index=False, encoding="utf-8-sig")
     return output_path

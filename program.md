@@ -18,15 +18,15 @@ Data:
 - `data/train.csv`: 162 labeled examples. This is the only training split.
 - `data/dev.csv`: 3200 labeled examples. Use only for validation, tuning, and model selection.
 - `data/test.csv` or `data/kaggle_test.csv`: 4000 unlabeled examples. Use only for final prediction.
-- Optional sample submission: `data/submission_sample.csv` or similar.
+- Sample submission: `data/sample_submissio.csv`.
 
 The only evaluation metric is Accuracy.
 
 Final submission must be CSV with exactly:
 
 ```csv
-Id,Category
-test_00000,咨询（含查询）业务规定
+ID,num_cnum
+test_00000,2
 ```
 
 ## Hard Rules
@@ -35,7 +35,7 @@ test_00000,咨询（含查询）业务规定
 - Do not train on `dev.csv`.
 - Do not use `test.csv` for anything except final prediction.
 - Do not change the fixed evaluation function in `prepare.py`.
-- Do not change the submission format written by `prepare.py`.
+- Do not change the submission format written by `prepare.py`; it must match `data/sample_submissio.csv`.
 - Prefer modifying only `train.py`.
 - Add dependencies only when the experiment genuinely needs them.
 
