@@ -31,6 +31,7 @@ from prepare import (
     get_device,
     load_tokenizer,
     make_dataloader,
+    move_batch_to_device,
     save_label_maps,
     set_seed,
     validate_data,
@@ -42,7 +43,7 @@ from prepare import (
 # ---------------------------------------------------------------------------
 
 MODEL_NAME = BASE_MODEL
-RUN_NAME = "macbert_baseline"
+RUN_NAME = "ensemble3_bs4_wmf2"
 TEXT_COLUMN = "word_mf2"
 MAX_LENGTH = MAX_SEQ_LEN
 BATCH_SIZE = 4
@@ -52,7 +53,8 @@ WEIGHT_DECAY = 0.01
 WARMUP_RATIO = 0.1
 LABEL_SMOOTHING = 0.05
 PATIENCE = 5
-SEED = 42
+SEEDS = [13, 42, 88]
+SEED = SEEDS[0]
 
 
 def train_one_epoch(model, dataloader, optimizer, scheduler, loss_fn, device) -> float:
@@ -78,41 +80,24 @@ def train_one_epoch(model, dataloader, optimizer, scheduler, loss_fn, device) ->
     return total_loss / max(total_examples, 1)
 
 
-def main() -> None:
-    t0 = time.time()
-    set_seed(SEED)
-    validate_data()
+def train_seed(seed: int, label_maps, tokenizer, device) -> tuple[float, Path]:
+    set_seed(seed)
 
-    run_dir = OUTPUT_DIR / RUN_NAME
-    best_dir = run_dir / "best_model"
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    label_maps = build_label_maps()
-    tokenizer = load_tokenizer(MODEL_NAME)
     train_loader = make_dataloader(
-        "train",
-        tokenizer,
-        BATCH_SIZE,
-        label_maps,
-        text_col=TEXT_COLUMN,
-        max_length=MAX_LENGTH,
-        shuffle=True,
+        "train", tokenizer, BATCH_SIZE, label_maps,
+        text_col=TEXT_COLUMN, max_length=MAX_LENGTH, shuffle=True,
     )
     dev_loader = make_dataloader(
-        "dev",
-        tokenizer,
-        BATCH_SIZE,
-        label_maps,
-        text_col=TEXT_COLUMN,
-        max_length=MAX_LENGTH,
-        shuffle=False,
+        "dev", tokenizer, BATCH_SIZE, label_maps,
+        text_col=TEXT_COLUMN, max_length=MAX_LENGTH, shuffle=False,
     )
 
-    device = get_device()
+    seed_dir = OUTPUT_DIR / RUN_NAME / f"seed{seed}"
+    best_dir = seed_dir / "best_model"
+    seed_dir.mkdir(parents=True, exist_ok=True)
+
     model = AutoModelForSequenceClassification.from_pretrained(
-        MODEL_NAME,
-        num_labels=len(label_maps.label_ids),
-        ignore_mismatched_sizes=True,
+        MODEL_NAME, num_labels=len(label_maps.label_ids), ignore_mismatched_sizes=True,
     ).to(device)
 
     optimizer = AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
@@ -124,12 +109,11 @@ def main() -> None:
     best_accuracy = -1.0
     best_epoch = 0
     bad_epochs = 0
-    print(f"device={device} model={MODEL_NAME} labels={len(label_maps.label_ids)}")
 
     for epoch in range(1, EPOCHS + 1):
         train_loss = train_one_epoch(model, train_loader, optimizer, scheduler, loss_fn, device)
         dev_accuracy = evaluate_accuracy(model, dev_loader, device)
-        print(f"epoch={epoch:02d} train_loss={train_loss:.6f} dev_accuracy={dev_accuracy:.6f}")
+        print(f"seed={seed} epoch={epoch:02d} train_loss={train_loss:.6f} dev_accuracy={dev_accuracy:.6f}")
 
         if dev_accuracy > best_accuracy:
             best_accuracy = dev_accuracy
@@ -142,26 +126,84 @@ def main() -> None:
         else:
             bad_epochs += 1
             if bad_epochs >= PATIENCE:
-                print(f"early_stopping epoch={epoch} best_epoch={best_epoch}")
+                print(f"seed={seed} early_stopping epoch={epoch} best_epoch={best_epoch}")
                 break
 
-    # Leave a ready-to-submit CSV for the best checkpoint.
-    model = AutoModelForSequenceClassification.from_pretrained(best_dir).to(device)
-    submission_path = write_submission(
-        model,
-        tokenizer,
-        output_path=run_dir / "submission.csv",
-        label_maps=label_maps,
-        batch_size=BATCH_SIZE,
-        text_col=TEXT_COLUMN,
-        max_length=MAX_LENGTH,
-        device=device,
+    return best_accuracy, best_dir
+
+
+def ensemble_submission(model_dirs: list[Path], tokenizer, label_maps, device, output_path: Path) -> Path:
+    from prepare import make_dataloader, predict_indices
+    test_loader = make_dataloader(
+        "test", tokenizer, BATCH_SIZE, label_maps,
+        text_col=TEXT_COLUMN, max_length=MAX_LENGTH, shuffle=False,
     )
+
+    models = [AutoModelForSequenceClassification.from_pretrained(str(d), ignore_mismatched_sizes=True).to(device) for d in model_dirs]
+    all_logits = []
+
+    for batch in test_loader:
+        model_inputs, _, ids = move_batch_to_device(batch, device)
+        logits_list = [m(**model_inputs).logits for m in models]
+        avg_logits = torch.stack(logits_list).mean(dim=0)
+        all_logits.append(avg_logits.cpu())
+
+    logits = torch.cat(all_logits)
+    pred_indices = logits.argmax(dim=-1).tolist()
+
+    import pandas as pd
+    rows = []
+    for sample_id, pred_index in zip(
+        [sample_id for batch in test_loader for sample_id in (move_batch_to_device(batch, device)[2] or [])],
+        pred_indices,
+    ):
+        label_id = label_maps.index_to_id[pred_index]
+        rows.append({"ID": sample_id, "num_cnum": label_id})
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(output_path, index=False, encoding="utf-8-sig")
+    return output_path
+
+
+def main() -> None:
+    t0 = time.time()
+    validate_data()
+
+    run_dir = OUTPUT_DIR / RUN_NAME
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    label_maps = build_label_maps()
+    tokenizer = load_tokenizer(MODEL_NAME)
+    device = get_device()
+
+    results = []
+    for seed in SEEDS:
+        acc, ckpt = train_seed(seed, label_maps, tokenizer, device)
+        results.append((seed, acc, ckpt))
+        print(f"seed={seed} best_dev_accuracy={acc:.6f} checkpoint={ckpt}")
+
+    best_idx = max(range(len(results)), key=lambda i: results[i][1])
+    best_seed, best_accuracy, best_dir = results[best_idx]
+
+    if len(SEEDS) > 1:
+        model_dirs = [r[2] for r in results]
+        submission_path = ensemble_submission(
+            model_dirs, tokenizer, label_maps, device,
+            output_path=run_dir / "submission.csv",
+        )
+    else:
+        model = AutoModelForSequenceClassification.from_pretrained(best_dir).to(device)
+        submission_path = write_submission(
+            model, tokenizer,
+            output_path=run_dir / "submission.csv",
+            label_maps=label_maps, batch_size=BATCH_SIZE,
+            text_col=TEXT_COLUMN, max_length=MAX_LENGTH, device=device,
+        )
 
     elapsed = time.time() - t0
     print("---")
-    print(f"dev_accuracy:     {best_accuracy:.6f}")
-    print(f"best_epoch:       {best_epoch}")
+    print(f"dev_accuracy:     {best_accuracy:.6f} (seed={best_seed})")
+    print(f"seeds:            {SEEDS}")
     print(f"training_seconds: {elapsed:.1f}")
     print(f"checkpoint:       {best_dir}")
     print(f"submission:       {submission_path}")
