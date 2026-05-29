@@ -43,7 +43,7 @@ from prepare import (
 
 MODEL_NAME = BASE_MODEL
 RUN_NAME = "macbert_baseline"
-TEXT_COLUMN = TEXT_COL
+TEXT_COLUMN = "word_mf2"
 MAX_LENGTH = MAX_SEQ_LEN
 BATCH_SIZE = 8
 EPOCHS = 30
