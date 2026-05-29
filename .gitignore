@@ -18,6 +18,8 @@ AGENTS.md
 
 # Experimental code/artifacts
 dev/
+outputs/
+run.log
 
 # Results file
 results.tsv

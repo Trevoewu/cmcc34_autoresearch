@@ -1,389 +1,370 @@
 """
-One-time data preparation for autoresearch experiments.
-Downloads data shards and trains a BPE tokenizer.
+Fixed Kaggle intent-classification harness.
+
+This file owns data download/discovery, preprocessing, tokenizer loading,
+dataloaders, validation accuracy, and submission writing. Experiment agents
+should treat it as read-only and make research changes in train.py.
 
 Usage:
-    python prepare.py                  # full prep (download + tokenizer)
-    python prepare.py --num-shards 8   # download only 8 shards (for testing)
-
-Data and tokenizer are stored in ~/.cache/autoresearch/.
+    uv run prepare.py
+    KAGGLE_COMPETITION=<competition-slug> uv run prepare.py --download
 """
 
-import os
-import sys
-import time
-import math
+from __future__ import annotations
+
 import argparse
-import pickle
-from multiprocessing import Pool
+import json
+import os
+import random
+import shutil
+import subprocess
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
 
-import requests
-import pyarrow.parquet as pq
-import rustbpe
-import tiktoken
+import numpy as np
+import pandas as pd
 import torch
+from torch.utils.data import DataLoader, Dataset
+from transformers import AutoTokenizer
 
 # ---------------------------------------------------------------------------
-# Constants (fixed, do not modify)
+# Fixed constants. Do not modify during experiments.
 # ---------------------------------------------------------------------------
 
-MAX_SEQ_LEN = 2048       # context length
-TIME_BUDGET = 300        # training time budget in seconds (5 minutes)
-EVAL_TOKENS = 40 * 524288  # number of tokens for val eval
+SEED = 42
+BASE_MODEL = "hfl/chinese-macbert-base"
+MAX_SEQ_LEN = 384
+TEXT_COL = "sentence_sep"
+ALT_TEXT_COL = "word_mf2"
+LABEL_COL = "c_numerical"
+CATEGORY_COL = "label_raw"
+TEST_ID_COL = "ID"
+
+DATA_DIR = Path("data")
+OUTPUT_DIR = Path("outputs")
+TRAIN_FILE = "train.csv"
+DEV_FILE = "dev.csv"
+TEST_FILE_CANDIDATES = ("kaggle_test.csv", "test.csv")
+SUBMISSION_FILE = "submission.csv"
+LABEL_MAP_FILE = "label_map.json"
+
 
 # ---------------------------------------------------------------------------
-# Configuration
+# Setup and data discovery
 # ---------------------------------------------------------------------------
 
-CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "autoresearch")
-DATA_DIR = os.path.join(CACHE_DIR, "data")
-TOKENIZER_DIR = os.path.join(CACHE_DIR, "tokenizer")
-BASE_URL = "https://huggingface.co/datasets/karpathy/climbmix-400b-shuffle/resolve/main"
-MAX_SHARD = 6542 # the last datashard is shard_06542.parquet
-VAL_SHARD = MAX_SHARD  # pinned validation shard (shard_06542)
-VAL_FILENAME = f"shard_{VAL_SHARD:05d}.parquet"
-VOCAB_SIZE = 8192
-
-# BPE split pattern (GPT-4 style, with \p{N}{1,2} instead of {1,3})
-SPLIT_PATTERN = r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,2}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"""
-
-SPECIAL_TOKENS = [f"<|reserved_{i}|>" for i in range(4)]
-BOS_TOKEN = "<|reserved_0|>"
-
-# ---------------------------------------------------------------------------
-# Data download
-# ---------------------------------------------------------------------------
-
-def download_single_shard(index):
-    """Download one parquet shard with retries. Returns True on success."""
-    filename = f"shard_{index:05d}.parquet"
-    filepath = os.path.join(DATA_DIR, filename)
-    if os.path.exists(filepath):
-        return True
-
-    url = f"{BASE_URL}/{filename}"
-    max_attempts = 5
-    for attempt in range(1, max_attempts + 1):
-        try:
-            response = requests.get(url, stream=True, timeout=30)
-            response.raise_for_status()
-            temp_path = filepath + ".tmp"
-            with open(temp_path, "wb") as f:
-                for chunk in response.iter_content(chunk_size=1024 * 1024):
-                    if chunk:
-                        f.write(chunk)
-            os.rename(temp_path, filepath)
-            print(f"  Downloaded {filename}")
-            return True
-        except (requests.RequestException, IOError) as e:
-            print(f"  Attempt {attempt}/{max_attempts} failed for {filename}: {e}")
-            for path in [filepath + ".tmp", filepath]:
-                if os.path.exists(path):
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
-            if attempt < max_attempts:
-                time.sleep(2 ** attempt)
-    return False
+def set_seed(seed: int = SEED) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
 
 
-def download_data(num_shards, download_workers=8):
-    """Download training shards + pinned validation shard."""
-    os.makedirs(DATA_DIR, exist_ok=True)
-    num_train = min(num_shards, MAX_SHARD)
-    ids = list(range(num_train))
-    if VAL_SHARD not in ids:
-        ids.append(VAL_SHARD)
+def get_device() -> torch.device:
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
 
-    # Count what's already downloaded
-    existing = sum(1 for i in ids if os.path.exists(os.path.join(DATA_DIR, f"shard_{i:05d}.parquet")))
-    if existing == len(ids):
-        print(f"Data: all {len(ids)} shards already downloaded at {DATA_DIR}")
+
+def required_paths(data_dir: Path = DATA_DIR) -> dict[str, Path]:
+    train_path = data_dir / TRAIN_FILE
+    dev_path = data_dir / DEV_FILE
+    test_path = next((data_dir / name for name in TEST_FILE_CANDIDATES if (data_dir / name).exists()), data_dir / TEST_FILE_CANDIDATES[-1])
+    return {"train": train_path, "dev": dev_path, "test": test_path}
+
+
+def data_ready(data_dir: Path = DATA_DIR) -> bool:
+    paths = required_paths(data_dir)
+    return all(path.exists() for path in paths.values())
+
+
+def download_kaggle_data(competition: str | None = None, data_dir: Path = DATA_DIR) -> None:
+    """Download competition files with the Kaggle CLI if local data is missing."""
+    if data_ready(data_dir):
+        print(f"Data: found train/dev/test files in {data_dir}")
         return
 
-    needed = len(ids) - existing
-    print(f"Data: downloading {needed} shards ({existing} already exist)...")
+    competition = competition or os.environ.get("KAGGLE_COMPETITION")
+    if not competition:
+        raise RuntimeError(
+            "Data files are missing and no competition slug was provided. "
+            "Put CSV files under data/ or run with KAGGLE_COMPETITION=<slug> uv run prepare.py --download."
+        )
+    if shutil.which("kaggle") is None:
+        raise RuntimeError("Kaggle CLI is not installed or not on PATH. Install/configure it, or place CSV files under data/.")
 
-    workers = max(1, min(download_workers, needed))
-    with Pool(processes=workers) as pool:
-        results = pool.map(download_single_shard, ids)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = data_dir / f"{competition}.zip"
+    cmd = ["kaggle", "competitions", "download", "-c", competition, "-p", str(data_dir)]
+    print("Data: running", " ".join(cmd))
+    subprocess.run(cmd, check=True)
 
-    ok = sum(1 for r in results if r)
-    print(f"Data: {ok}/{len(ids)} shards ready at {DATA_DIR}")
+    if zip_path.exists():
+        print(f"Data: extracting {zip_path}")
+        with zipfile.ZipFile(zip_path) as zf:
+            zf.extractall(data_dir)
 
-# ---------------------------------------------------------------------------
-# Tokenizer training
-# ---------------------------------------------------------------------------
-
-def list_parquet_files():
-    """Return sorted list of parquet file paths in the data directory."""
-    files = sorted(f for f in os.listdir(DATA_DIR) if f.endswith(".parquet") and not f.endswith(".tmp"))
-    return [os.path.join(DATA_DIR, f) for f in files]
-
-
-def text_iterator(max_chars=1_000_000_000, doc_cap=10_000):
-    """Yield documents from training split (all shards except pinned val shard)."""
-    parquet_paths = [p for p in list_parquet_files() if not p.endswith(VAL_FILENAME)]
-    nchars = 0
-    for filepath in parquet_paths:
-        pf = pq.ParquetFile(filepath)
-        for rg_idx in range(pf.num_row_groups):
-            rg = pf.read_row_group(rg_idx)
-            for text in rg.column("text").to_pylist():
-                doc = text[:doc_cap] if len(text) > doc_cap else text
-                nchars += len(doc)
-                yield doc
-                if nchars >= max_chars:
-                    return
+    if not data_ready(data_dir):
+        paths = required_paths(data_dir)
+        missing = [str(path) for path in paths.values() if not path.exists()]
+        raise FileNotFoundError(f"Kaggle download finished, but required files are still missing: {missing}")
+    print(f"Data: ready at {data_dir}")
 
 
-def train_tokenizer():
-    """Train BPE tokenizer using rustbpe, save as tiktoken pickle."""
-    tokenizer_pkl = os.path.join(TOKENIZER_DIR, "tokenizer.pkl")
-    token_bytes_path = os.path.join(TOKENIZER_DIR, "token_bytes.pt")
+def read_csv(path: Path) -> pd.DataFrame:
+    return pd.read_csv(path, encoding="utf-8-sig")
 
-    if os.path.exists(tokenizer_pkl) and os.path.exists(token_bytes_path):
-        print(f"Tokenizer: already trained at {TOKENIZER_DIR}")
-        return
 
-    os.makedirs(TOKENIZER_DIR, exist_ok=True)
+def load_split(split: str, data_dir: Path = DATA_DIR) -> pd.DataFrame:
+    paths = required_paths(data_dir)
+    if split not in paths:
+        raise ValueError(f"Unknown split {split!r}; expected one of {sorted(paths)}")
+    path = paths[split]
+    if not path.exists():
+        raise FileNotFoundError(f"Missing {split} file: {path}. Run uv run prepare.py first.")
+    return read_csv(path)
 
-    parquet_files = list_parquet_files()
-    if len(parquet_files) < 2:
-        print("Tokenizer: need at least 2 data shards (1 train + 1 val). Download more data first.")
-        sys.exit(1)
 
-    # --- Train with rustbpe ---
-    print("Tokenizer: training BPE tokenizer...")
-    t0 = time.time()
+def validate_data(data_dir: Path = DATA_DIR) -> None:
+    train = load_split("train", data_dir)
+    dev = load_split("dev", data_dir)
+    test = load_split("test", data_dir)
+    for name, df in (("train", train), ("dev", dev), ("test", test)):
+        if TEXT_COL not in df.columns and ALT_TEXT_COL not in df.columns:
+            raise ValueError(f"{name} split needs {TEXT_COL!r} or {ALT_TEXT_COL!r}; got {list(df.columns)}")
+    for name, df in (("train", train), ("dev", dev)):
+        for col in (LABEL_COL, CATEGORY_COL):
+            if col not in df.columns:
+                raise ValueError(f"{name} split is missing required column {col!r}")
+    if TEST_ID_COL not in test.columns:
+        raise ValueError(f"test split is missing required id column {TEST_ID_COL!r}")
+    labels = build_label_maps(train)
+    missing_dev_labels = sorted(set(dev[LABEL_COL].astype(int)) - set(labels.label_ids))
+    if missing_dev_labels:
+        raise ValueError(f"dev contains labels absent from train: {missing_dev_labels}")
+    print(f"Data: train={len(train)} dev={len(dev)} test={len(test)} labels={len(labels.label_ids)}")
 
-    tokenizer = rustbpe.Tokenizer()
-    vocab_size_no_special = VOCAB_SIZE - len(SPECIAL_TOKENS)
-    tokenizer.train_from_iterator(text_iterator(), vocab_size_no_special, pattern=SPLIT_PATTERN)
-
-    # Build tiktoken encoding from trained merges
-    pattern = tokenizer.get_pattern()
-    mergeable_ranks = {bytes(k): v for k, v in tokenizer.get_mergeable_ranks()}
-    tokens_offset = len(mergeable_ranks)
-    special_tokens = {name: tokens_offset + i for i, name in enumerate(SPECIAL_TOKENS)}
-    enc = tiktoken.Encoding(
-        name="rustbpe",
-        pat_str=pattern,
-        mergeable_ranks=mergeable_ranks,
-        special_tokens=special_tokens,
-    )
-
-    # Save tokenizer
-    with open(tokenizer_pkl, "wb") as f:
-        pickle.dump(enc, f)
-
-    t1 = time.time()
-    print(f"Tokenizer: trained in {t1 - t0:.1f}s, saved to {tokenizer_pkl}")
-
-    # --- Build token_bytes lookup for BPB evaluation ---
-    print("Tokenizer: building token_bytes lookup...")
-    special_set = set(SPECIAL_TOKENS)
-    token_bytes_list = []
-    for token_id in range(enc.n_vocab):
-        token_str = enc.decode([token_id])
-        if token_str in special_set:
-            token_bytes_list.append(0)
-        else:
-            token_bytes_list.append(len(token_str.encode("utf-8")))
-    token_bytes_tensor = torch.tensor(token_bytes_list, dtype=torch.int32)
-    torch.save(token_bytes_tensor, token_bytes_path)
-    print(f"Tokenizer: saved token_bytes to {token_bytes_path}")
-
-    # Sanity check
-    test = "Hello world! Numbers: 123. Unicode: 你好"
-    encoded = enc.encode_ordinary(test)
-    decoded = enc.decode(encoded)
-    assert decoded == test, f"Tokenizer roundtrip failed: {test!r} -> {decoded!r}"
-    print(f"Tokenizer: sanity check passed (vocab_size={enc.n_vocab})")
 
 # ---------------------------------------------------------------------------
-# Runtime utilities (imported by train.py)
+# Label mapping and tokenization
 # ---------------------------------------------------------------------------
 
-class Tokenizer:
-    """Minimal tokenizer wrapper. Training is handled above."""
+@dataclass(frozen=True)
+class LabelMaps:
+    label_ids: list[int]
+    id_to_index: dict[int, int]
+    index_to_id: dict[int, int]
+    id_to_category: dict[int, str]
 
-    def __init__(self, enc):
-        self.enc = enc
-        self.bos_token_id = enc.encode_single_token(BOS_TOKEN)
+    def to_dict(self) -> dict:
+        return {
+            "label_ids": self.label_ids,
+            "id_to_category": {str(k): v for k, v in self.id_to_category.items()},
+        }
 
     @classmethod
-    def from_directory(cls, tokenizer_dir=TOKENIZER_DIR):
-        with open(os.path.join(tokenizer_dir, "tokenizer.pkl"), "rb") as f:
-            enc = pickle.load(f)
-        return cls(enc)
-
-    def get_vocab_size(self):
-        return self.enc.n_vocab
-
-    def get_bos_token_id(self):
-        return self.bos_token_id
-
-    def encode(self, text, prepend=None, num_threads=8):
-        if prepend is not None:
-            prepend_id = prepend if isinstance(prepend, int) else self.enc.encode_single_token(prepend)
-        if isinstance(text, str):
-            ids = self.enc.encode_ordinary(text)
-            if prepend is not None:
-                ids.insert(0, prepend_id)
-        elif isinstance(text, list):
-            ids = self.enc.encode_ordinary_batch(text, num_threads=num_threads)
-            if prepend is not None:
-                for row in ids:
-                    row.insert(0, prepend_id)
-        else:
-            raise ValueError(f"Invalid input type: {type(text)}")
-        return ids
-
-    def decode(self, ids):
-        return self.enc.decode(ids)
+    def from_dict(cls, obj: dict) -> "LabelMaps":
+        label_ids = [int(x) for x in obj["label_ids"]]
+        id_to_category = {int(k): v for k, v in obj["id_to_category"].items()}
+        return cls(
+            label_ids=label_ids,
+            id_to_index={label_id: i for i, label_id in enumerate(label_ids)},
+            index_to_id={i: label_id for i, label_id in enumerate(label_ids)},
+            id_to_category=id_to_category,
+        )
 
 
-def get_token_bytes(device="cpu"):
-    path = os.path.join(TOKENIZER_DIR, "token_bytes.pt")
-    with open(path, "rb") as f:
-        return torch.load(f, map_location=device)
+def build_label_maps(train_df: pd.DataFrame | None = None) -> LabelMaps:
+    if train_df is None:
+        train_df = load_split("train")
+    label_rows = (
+        train_df[[LABEL_COL, CATEGORY_COL]]
+        .drop_duplicates()
+        .sort_values(LABEL_COL)
+        .itertuples(index=False)
+    )
+    id_to_category = {int(label_id): str(category) for label_id, category in label_rows}
+    label_ids = sorted(id_to_category)
+    return LabelMaps(
+        label_ids=label_ids,
+        id_to_index={label_id: i for i, label_id in enumerate(label_ids)},
+        index_to_id={i: label_id for i, label_id in enumerate(label_ids)},
+        id_to_category=id_to_category,
+    )
 
 
-def _document_batches(split, tokenizer_batch_size=128):
-    """Infinite iterator over document batches from parquet files."""
-    parquet_paths = list_parquet_files()
-    assert len(parquet_paths) > 0, "No parquet files found. Run prepare.py first."
-    val_path = os.path.join(DATA_DIR, VAL_FILENAME)
-    if split == "train":
-        parquet_paths = [p for p in parquet_paths if p != val_path]
-        assert len(parquet_paths) > 0, "No training shards found."
-    else:
-        parquet_paths = [val_path]
-    epoch = 1
-    while True:
-        for filepath in parquet_paths:
-            pf = pq.ParquetFile(filepath)
-            for rg_idx in range(pf.num_row_groups):
-                rg = pf.read_row_group(rg_idx)
-                batch = rg.column('text').to_pylist()
-                for i in range(0, len(batch), tokenizer_batch_size):
-                    yield batch[i:i+tokenizer_batch_size], epoch
-        epoch += 1
+def save_label_maps(label_maps: LabelMaps, output_dir: Path) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with (output_dir / LABEL_MAP_FILE).open("w", encoding="utf-8") as f:
+        json.dump(label_maps.to_dict(), f, ensure_ascii=False, indent=2)
 
 
-def make_dataloader(tokenizer, B, T, split, buffer_size=1000):
-    """
-    BOS-aligned dataloader with best-fit packing.
-    Every row starts with BOS. Documents packed using best-fit to minimize cropping.
-    When no document fits remaining space, crops shortest doc to fill exactly.
-    100% utilization (no padding).
-    """
-    assert split in ["train", "val"]
-    row_capacity = T + 1
-    batches = _document_batches(split)
-    bos_token = tokenizer.get_bos_token_id()
-    doc_buffer = []
-    epoch = 1
+def load_label_maps(output_dir: Path) -> LabelMaps:
+    with (output_dir / LABEL_MAP_FILE).open("r", encoding="utf-8") as f:
+        return LabelMaps.from_dict(json.load(f))
 
-    def refill_buffer():
-        nonlocal epoch
-        doc_batch, epoch = next(batches)
-        token_lists = tokenizer.encode(doc_batch, prepend=bos_token)
-        doc_buffer.extend(token_lists)
 
-    # Pre-allocate buffers: [inputs (B*T) | targets (B*T)]
-    row_buffer = torch.empty((B, row_capacity), dtype=torch.long)
-    cpu_buffer = torch.empty(2 * B * T, dtype=torch.long, pin_memory=True)
-    gpu_buffer = torch.empty(2 * B * T, dtype=torch.long, device="cuda")
-    cpu_inputs = cpu_buffer[:B * T].view(B, T)
-    cpu_targets = cpu_buffer[B * T:].view(B, T)
-    inputs = gpu_buffer[:B * T].view(B, T)
-    targets = gpu_buffer[B * T:].view(B, T)
+def load_tokenizer(model_name: str = BASE_MODEL):
+    return AutoTokenizer.from_pretrained(model_name, use_fast=True)
 
-    while True:
-        for row_idx in range(B):
-            pos = 0
-            while pos < row_capacity:
-                while len(doc_buffer) < buffer_size:
-                    refill_buffer()
 
-                remaining = row_capacity - pos
+def normalize_text(text, tokenizer, keep_dialog_sep: bool = True) -> str:
+    text = "" if pd.isna(text) else str(text)
+    if keep_dialog_sep and getattr(tokenizer, "sep_token", None):
+        return text.replace("[SEP]", f" {tokenizer.sep_token} ")
+    return text.replace("[SEP]", " ")
 
-                # Find largest doc that fits entirely
-                best_idx = -1
-                best_len = 0
-                for i, doc in enumerate(doc_buffer):
-                    doc_len = len(doc)
-                    if doc_len <= remaining and doc_len > best_len:
-                        best_idx = i
-                        best_len = doc_len
-
-                if best_idx >= 0:
-                    doc = doc_buffer.pop(best_idx)
-                    row_buffer[row_idx, pos:pos + len(doc)] = torch.tensor(doc, dtype=torch.long)
-                    pos += len(doc)
-                else:
-                    # No doc fits — crop shortest to fill remaining
-                    shortest_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
-                    doc = doc_buffer.pop(shortest_idx)
-                    row_buffer[row_idx, pos:pos + remaining] = torch.tensor(doc[:remaining], dtype=torch.long)
-                    pos += remaining
-
-        cpu_inputs.copy_(row_buffer[:, :-1])
-        cpu_targets.copy_(row_buffer[:, 1:])
-        gpu_buffer.copy_(cpu_buffer, non_blocking=True)
-        yield inputs, targets, epoch
 
 # ---------------------------------------------------------------------------
-# Evaluation (DO NOT CHANGE — this is the fixed metric)
+# Dataset and dataloaders
+# ---------------------------------------------------------------------------
+
+class IntentDataset(Dataset):
+    def __init__(
+        self,
+        df: pd.DataFrame,
+        tokenizer,
+        split: str,
+        label_maps: LabelMaps,
+        text_col: str = TEXT_COL,
+        max_length: int = MAX_SEQ_LEN,
+        keep_dialog_sep: bool = True,
+    ):
+        self.df = df.reset_index(drop=True)
+        self.tokenizer = tokenizer
+        self.split = split
+        self.label_maps = label_maps
+        self.text_col = text_col if text_col in df.columns else ALT_TEXT_COL
+        self.max_length = max_length
+        self.keep_dialog_sep = keep_dialog_sep
+
+    def __len__(self) -> int:
+        return len(self.df)
+
+    def __getitem__(self, idx: int) -> dict:
+        row = self.df.iloc[idx]
+        text = normalize_text(row[self.text_col], self.tokenizer, self.keep_dialog_sep)
+        item = self.tokenizer(
+            text,
+            truncation=True,
+            padding="max_length",
+            max_length=self.max_length,
+            return_tensors="pt",
+        )
+        item = {k: v.squeeze(0) for k, v in item.items()}
+        if self.split in {"train", "dev"}:
+            label_id = int(row[LABEL_COL])
+            item["labels"] = torch.tensor(self.label_maps.id_to_index[label_id], dtype=torch.long)
+        else:
+            item["ids"] = str(row[TEST_ID_COL])
+        return item
+
+
+def collate_batch(rows: Iterable[dict]) -> dict:
+    rows = list(rows)
+    batch = {}
+    for key in rows[0]:
+        values = [row[key] for row in rows]
+        batch[key] = values if key == "ids" else torch.stack(values)
+    return batch
+
+
+def make_dataloader(
+    split: str,
+    tokenizer,
+    batch_size: int,
+    label_maps: LabelMaps | None = None,
+    text_col: str = TEXT_COL,
+    max_length: int = MAX_SEQ_LEN,
+    shuffle: bool | None = None,
+    num_workers: int = 0,
+) -> DataLoader:
+    df = load_split(split)
+    label_maps = label_maps or build_label_maps()
+    if shuffle is None:
+        shuffle = split == "train"
+    dataset = IntentDataset(df, tokenizer, split, label_maps, text_col=text_col, max_length=max_length)
+    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, num_workers=num_workers, collate_fn=collate_batch)
+
+
+def move_batch_to_device(batch: dict, device: torch.device) -> tuple[dict, torch.Tensor | None, list[str] | None]:
+    ids = batch.pop("ids", None)
+    labels = batch.pop("labels", None)
+    model_inputs = {k: v.to(device) for k, v in batch.items()}
+    if labels is not None:
+        labels = labels.to(device)
+    return model_inputs, labels, ids
+
+
+# ---------------------------------------------------------------------------
+# Evaluation and submission
 # ---------------------------------------------------------------------------
 
 @torch.no_grad()
-def evaluate_bpb(model, tokenizer, batch_size):
-    """
-    Bits per byte (BPB): vocab size-independent evaluation metric.
-    Sums per-token cross-entropy (in nats), sums target byte lengths,
-    then converts nats/byte to bits/byte. Special tokens (byte length 0)
-    are excluded from both sums.
-    Uses fixed MAX_SEQ_LEN so results are comparable across configs.
-    """
-    token_bytes = get_token_bytes(device="cuda")
-    val_loader = make_dataloader(tokenizer, batch_size, MAX_SEQ_LEN, "val")
-    steps = EVAL_TOKENS // (batch_size * MAX_SEQ_LEN)
-    total_nats = 0.0
-    total_bytes = 0
-    for _ in range(steps):
-        x, y, _ = next(val_loader)
-        loss_flat = model(x, y, reduction='none').view(-1)
-        y_flat = y.view(-1)
-        nbytes = token_bytes[y_flat]
-        mask = nbytes > 0
-        total_nats += (loss_flat * mask).sum().item()
-        total_bytes += nbytes.sum().item()
-    return total_nats / (math.log(2) * total_bytes)
+def evaluate_accuracy(model, dataloader: DataLoader, device: torch.device) -> float:
+    model.eval()
+    total = 0
+    correct = 0
+    for batch in dataloader:
+        model_inputs, labels, _ = move_batch_to_device(batch, device)
+        logits = model(**model_inputs).logits
+        preds = logits.argmax(dim=-1)
+        correct += (preds == labels).sum().item()
+        total += labels.numel()
+    return correct / max(total, 1)
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def predict_indices(model, dataloader: DataLoader, device: torch.device) -> list[tuple[str, int]]:
+    model.eval()
+    predictions: list[tuple[str, int]] = []
+    for batch in dataloader:
+        model_inputs, _, ids = move_batch_to_device(batch, device)
+        logits = model(**model_inputs).logits
+        pred_indices = logits.argmax(dim=-1).cpu().tolist()
+        predictions.extend((sample_id, int(pred_index)) for sample_id, pred_index in zip(ids, pred_indices))
+    return predictions
+
+
+def write_submission(
+    model,
+    tokenizer,
+    output_path: Path = OUTPUT_DIR / SUBMISSION_FILE,
+    label_maps: LabelMaps | None = None,
+    batch_size: int = 16,
+    text_col: str = TEXT_COL,
+    max_length: int = MAX_SEQ_LEN,
+    device: torch.device | None = None,
+) -> Path:
+    label_maps = label_maps or build_label_maps()
+    device = device or get_device()
+    test_loader = make_dataloader("test", tokenizer, batch_size, label_maps, text_col=text_col, max_length=max_length, shuffle=False)
+    rows = []
+    for sample_id, pred_index in predict_indices(model, test_loader, device):
+        label_id = label_maps.index_to_id[pred_index]
+        rows.append({"Id": sample_id, "Category": label_maps.id_to_category[label_id]})
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(output_path, index=False, encoding="utf-8-sig")
+    return output_path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Prepare and validate Kaggle intent-classification data.")
+    parser.add_argument("--download", action="store_true", help="Download data with the Kaggle CLI if files are missing.")
+    parser.add_argument("--competition", default=None, help="Kaggle competition slug. Can also be set with KAGGLE_COMPETITION.")
+    args = parser.parse_args()
+    if args.download:
+        download_kaggle_data(args.competition)
+    validate_data()
+    label_maps = build_label_maps()
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    save_label_maps(label_maps, OUTPUT_DIR)
+    print(f"Labels: wrote {OUTPUT_DIR / LABEL_MAP_FILE}")
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Prepare data and tokenizer for autoresearch")
-    parser.add_argument("--num-shards", type=int, default=10, help="Number of training shards to download (-1 = all). Val shard is always pinned.")
-    parser.add_argument("--download-workers", type=int, default=8, help="Number of parallel download workers")
-    args = parser.parse_args()
-
-    num_shards = MAX_SHARD if args.num_shards == -1 else args.num_shards
-
-    print(f"Cache directory: {CACHE_DIR}")
-    print()
-
-    # Step 1: Download data
-    download_data(num_shards, download_workers=args.download_workers)
-    print()
-
-    # Step 2: Train tokenizer
-    train_tokenizer()
-    print()
-    print("Done! Ready to train.")
+    main()
